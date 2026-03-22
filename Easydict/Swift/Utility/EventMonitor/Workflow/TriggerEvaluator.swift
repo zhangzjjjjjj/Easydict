@@ -17,6 +17,11 @@ final class TriggerEvaluator {
 
     var onTrigger: ((EZTriggerType) -> ())?
 
+    func resetState() {
+        recordedEvents.removeAll(keepingCapacity: true)
+        commandKeyEvents.removeAll(keepingCapacity: true)
+    }
+
     func updateRecordedEvents(_ event: NSEvent) {
         if recordedEvents.count >= Constants.recordEventCount {
             recordedEvents.removeFirst()

@@ -23,13 +23,38 @@ final class SelectionWorkflow {
     var onStartMonitoringKeyboard: (() -> ())?
     var onBrowserURLUpdated: ((String?) -> ())?
 
+    func cancelPendingWork() {
+        if Thread.isMainThread {
+            cancelPendingWorkOnMainThread()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.cancelPendingWorkOnMainThread()
+            }
+        }
+    }
+
     func getSelectedTextSnapshot(completion: @escaping (SelectedTextSnapshot?) -> ()) {
-        recordSelectTextInfo()
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.getSelectedTextSnapshot(completion: completion)
+            }
+            return
+        }
+
+        activeSnapshotRequestID &+= 1
+        let requestID = activeSnapshotRequestID
+
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = nil
+
         let frontmostApp = contextProvider?.frontmostApplication
+        let frontmostBundleID = frontmostApp?.bundleIdentifier ?? ""
+
         logInfo("getSelectedText in App: \(String(describing: frontmostApp))")
 
         isSelectedTextEditable = false
         updateEndPoint()
+        recordSelectTextInfoIfNeeded(bundleID: frontmostBundleID)
 
         guard let systemUtility else {
             completion(nil)
@@ -39,12 +64,25 @@ final class SelectionWorkflow {
         let isFocusedTextField = systemUtility.isFocusedTextField()
         logInfo("Is focused text field: \(isFocusedTextField ? "YES" : "NO")")
 
-        Task {
+        let finish: (SelectedTextSnapshot?, Bool) -> () = { [weak self] snapshot, editable in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.activeSnapshotRequestID == requestID else { return }
+
+                self.activeSnapshotTask = nil
+                self.isSelectedTextEditable = snapshot?.isEditable ?? editable
+                completion(snapshot)
+            }
+        }
+
+        activeSnapshotTask = Task { [weak self] in
+            guard let self else { return }
+
             do {
                 let text = try await systemUtility.getSelectedText(strategy: .accessibility)?.trim() ?? ""
+                try Task.checkCancellation()
+
                 let editable = systemUtility.isFocusedTextField()
-                isSelectedTextEditable = editable
-                let frontmostBundleID = frontmostApp?.bundleIdentifier ?? ""
                 let isBrowser = AppleScriptTask.isBrowserSupportingAppleScript(frontmostBundleID)
                 let preferAppleScript = MyConfiguration.shared.preferAppleScriptAPI
 
@@ -52,13 +90,15 @@ final class SelectionWorkflow {
                     if MyConfiguration.shared.autoSelectText {
                         onStartMonitoringKeyboard?()
                     }
+
                     if !isBrowser || !preferAppleScript {
-                        completion(
+                        finish(
                             .init(
                                 text: text,
                                 selectTextType: .accessibility,
                                 isEditable: editable
-                            )
+                            ),
+                            editable
                         )
                         return
                     }
@@ -68,29 +108,45 @@ final class SelectionWorkflow {
                     if AXIsProcessTrustedWithOptions([
                         kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
                     ] as CFDictionary) == false {
-                        completion(nil)
+                        finish(nil, editable)
                         return
                     }
                 }
 
                 if isBrowser {
-                    await getSelectedTextFromBrowser(
+                    let snapshot = await getSelectedTextFromBrowser(
                         bundleID: frontmostBundleID,
-                        accessibilityFallback: text,
-                        completion: completion
+                        accessibilityFallback: text
                     )
+                    if Task.isCancelled { return }
+
+                    finish(snapshot, snapshot?.isEditable ?? editable)
                     return
                 }
 
                 if text.isEmpty {
-                    handleForceGetSelectedTextOnAXError(axError: .success, completion: completion)
+                    let snapshot = await handleForceGetSelectedTextOnAXError(axError: .success)
+                    if Task.isCancelled { return }
+
+                    finish(snapshot, snapshot?.isEditable ?? editable)
                     return
                 }
 
-                completion(.init(text: text, selectTextType: .accessibility, isEditable: editable))
+                finish(
+                    .init(text: text, selectTextType: .accessibility, isEditable: editable),
+                    editable
+                )
+            } catch is CancellationError {
+                return
             } catch let error as NSError {
+                if Task.isCancelled { return }
+
                 let axError = AXError(rawValue: Int32(error.code)) ?? .failure
-                handleForceGetSelectedTextOnAXError(axError: axError, completion: completion)
+                let editable = systemUtility.isFocusedTextField()
+                let snapshot = await self.handleForceGetSelectedTextOnAXError(axError: axError)
+                if Task.isCancelled { return }
+
+                finish(snapshot, snapshot?.isEditable ?? editable)
             }
         }
     }
@@ -111,89 +167,152 @@ final class SelectionWorkflow {
 
     // MARK: Private
 
-    private func recordSelectTextInfo() {
-        contextProvider?.recordSelectTextInfo { [weak self] urlString in
-            self?.onBrowserURLUpdated?(urlString)
-        }
+    private enum Constants {
+        static let forceGetSelectedTextCooldown: TimeInterval = 0.35
+        static let noCopyMenuItemCacheInterval: TimeInterval = 2
+    }
+
+    private var activeSnapshotTask: Task<(), Never>?
+    private var activeSnapshotRequestID: UInt64 = 0
+
+    private var contextUpdateTask: Task<(), Never>?
+    private var contextUpdateRequestID: UInt64 = 0
+
+    private var lastForceGetSelectedTextBundleID: String?
+    private var lastForceGetSelectedTextTimestamp: TimeInterval = 0
+
+    private var lastNoCopyMenuItemBundleID: String?
+    private var lastNoCopyMenuItemTimestamp: TimeInterval = 0
+
+    private func cancelPendingWorkOnMainThread() {
+        activeSnapshotRequestID &+= 1
+        activeSnapshotTask?.cancel()
+        activeSnapshotTask = nil
+
+        contextUpdateRequestID &+= 1
+        contextUpdateTask?.cancel()
+        contextUpdateTask = nil
     }
 
     private func updateEndPoint() {
         EventMonitor.shared.endPoint = NSEvent.mouseLocation
     }
 
+    private func recordSelectTextInfoIfNeeded(bundleID: String) {
+        guard AppleScriptTask.isBrowserSupportingAppleScript(bundleID) else {
+            contextUpdateRequestID &+= 1
+            contextUpdateTask?.cancel()
+            contextUpdateTask = nil
+            onBrowserURLUpdated?(nil)
+            return
+        }
+
+        contextUpdateRequestID &+= 1
+        let requestID = contextUpdateRequestID
+
+        contextUpdateTask?.cancel()
+        contextUpdateTask = Task { [weak self] in
+            guard let self else { return }
+
+            do {
+                let urlString = try await AppleScriptTask.getCurrentTabURLFromBrowser(bundleID)
+                if Task.isCancelled { return }
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard contextUpdateRequestID == requestID else { return }
+
+                    contextUpdateTask = nil
+                    onBrowserURLUpdated?(urlString)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                logError("Failed to get browser tab url: \(error)")
+            }
+        }
+    }
+
     private func getSelectedTextFromBrowser(
         bundleID: String,
-        accessibilityFallback: String,
-        completion: @escaping (SelectedTextSnapshot?) -> ()
-    ) async {
+        accessibilityFallback: String
+    ) async
+        -> SelectedTextSnapshot? {
         do {
             let selectedText = try await AppleScriptTask.getSelectedTextFromBrowser(bundleID)
+            try Task.checkCancellation()
+
             let trimmed = selectedText?.trim() ?? ""
             if !trimmed.isEmpty {
                 let isEditable = systemUtility?.isFocusedTextField() ?? false
-                isSelectedTextEditable = isEditable
-                completion(.init(text: trimmed, selectTextType: .appleScript, isEditable: isEditable))
-                return
+                return .init(text: trimmed, selectTextType: .appleScript, isEditable: isEditable)
             }
+
             logInfo("AppleScript get selected text is empty, try to use force get selected text for browser")
-            tryForceGetSelectedText(completion)
+            return await tryForceGetSelectedText()
+        } catch is CancellationError {
+            return nil
         } catch {
             logError("Failed to get selected text from browser: \(error)")
             if !accessibilityFallback.isEmpty {
                 logInfo("Fallback to use Accessibility selected text: \(accessibilityFallback)")
                 let isEditable = systemUtility?.isFocusedTextField() ?? false
-                isSelectedTextEditable = isEditable
-                completion(.init(
+                return .init(
                     text: accessibilityFallback,
                     selectTextType: .accessibility,
                     isEditable: isEditable
-                ))
-                return
+                )
             }
-            tryForceGetSelectedText(completion)
+
+            return await tryForceGetSelectedText()
         }
     }
 
-    private func handleForceGetSelectedTextOnAXError(
-        axError: AXError,
-        completion: @escaping (SelectedTextSnapshot?) -> ()
-    ) {
+    private func handleForceGetSelectedTextOnAXError(axError: AXError) async -> SelectedTextSnapshot? {
         if shouldForceGetSelectedText(axError: axError) {
-            tryForceGetSelectedText(completion)
+            return await tryForceGetSelectedText()
         } else {
-            completion(nil)
+            return nil
         }
     }
 
-    private func tryForceGetSelectedText(_ completion: @escaping (SelectedTextSnapshot?) -> ()) {
+    private func tryForceGetSelectedText() async -> SelectedTextSnapshot? {
         if isFrontmostAppSelf() {
             logInfo("Frontmost app is Easydict, skip force get selected text")
-            completion(nil)
-            return
+            return nil
         }
 
         let enableForce = MyConfiguration.shared.enableForceGetSelectedText
         logInfo("Enable force get selected text: \(enableForce ? "YES" : "NO")")
         guard enableForce else {
-            completion(nil)
-            return
+            return nil
         }
+
+        let bundleID = contextProvider?.frontmostApplication?.bundleIdentifier ?? ""
+        let currentTimestamp = Date().timeIntervalSinceReferenceDate
+        if lastForceGetSelectedTextBundleID == bundleID,
+           currentTimestamp - lastForceGetSelectedTextTimestamp < Constants.forceGetSelectedTextCooldown {
+            logInfo("Skip force get selected text because the last attempt is still in cooldown")
+            return nil
+        }
+
+        lastForceGetSelectedTextBundleID = bundleID
+        lastForceGetSelectedTextTimestamp = currentTimestamp
 
         logInfo("Use force get selected text")
 
         if MyConfiguration.shared.forceGetSelectedTextType == .menuBarActionCopy {
-            getSelectedTextByMenuBarActionCopyFirst(completion)
+            return await getSelectedTextByMenuBarActionCopyFirst()
         } else {
-            getSelectedTextBySimulatedKeyFirst(completion)
+            return await getSelectedTextBySimulatedKeyFirst()
         }
     }
 
-    private func getSelectedTextBySimulatedKey(_ completion: @escaping (SelectedTextSnapshot?) -> ()) {
+    private func getSelectedTextBySimulatedKey() async -> SelectedTextSnapshot? {
         logInfo("Get selected text by simulated key.")
 
         guard let contextProvider else {
-            completion(nil)
-            return
+            return nil
         }
 
         let frontmostTriggerType = contextProvider.frontmostAppTriggerType(
@@ -204,72 +323,67 @@ final class SelectionWorkflow {
             logInfo(
                 "Frontmost app trigger type does not contain current trigger type: \(EventMonitor.shared.triggerType)"
             )
-            completion(nil)
-            return
+            return nil
         }
 
-        Task {
-            do {
-                let selectedText = try await systemUtility?.getSelectedText(strategy: .shortcut)
-                logInfo("Get selected text by simulated key success: \(selectedText ?? "")")
-                let isEditable = systemUtility?.isFocusedTextField() ?? false
-                isSelectedTextEditable = isEditable
-                completion(.init(
-                    text: selectedText,
-                    selectTextType: .simulatedKey,
-                    isEditable: isEditable
-                ))
-            } catch {
-                completion(nil)
-            }
+        do {
+            let selectedText = try await systemUtility?.getSelectedText(strategy: .shortcut)
+            try Task.checkCancellation()
+
+            logInfo("Get selected text by simulated key success: \(selectedText ?? "")")
+            let isEditable = systemUtility?.isFocusedTextField() ?? false
+            return .init(
+                text: selectedText,
+                selectTextType: .simulatedKey,
+                isEditable: isEditable
+            )
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return nil
         }
     }
 
-    private func getSelectedTextByMenuBarActionCopy(
-        _ completion: @escaping (String?, Error?) -> ()
-    ) {
+    private func getSelectedTextByMenuBarActionCopy() async -> (String?, Error?) {
         logInfo("Get selected text by menu bar action copy")
-        Task {
-            do {
-                let selectedText = try await systemUtility?.getSelectedText(strategy: .menuAction)
-                completion(selectedText ?? nil, nil)
-            } catch {
-                completion(nil, error)
-            }
+
+        do {
+            let selectedText = try await systemUtility?.getSelectedText(strategy: .menuAction)
+            return (selectedText ?? nil, nil)
+        } catch {
+            return (nil, error)
         }
     }
 
-    private func getSelectedTextBySimulatedKeyFirst(_ completion: @escaping (SelectedTextSnapshot?) -> ()) {
+    private func getSelectedTextBySimulatedKeyFirst() async -> SelectedTextSnapshot? {
         logInfo("Get selected text by simulated key first")
-        getSelectedTextBySimulatedKey { [weak self] snapshot in
-            guard let self else { return }
-            if let text = snapshot?.text, !text.isEmpty {
-                completion(snapshot)
-                return
-            }
-            logError("Get selected text by simulated key is empty, try to use menu bar action copy")
-            getSelectedTextByMenuBarActionCopy { text, _ in
-                guard let text, !text.isEmpty else {
-                    completion(nil)
-                    return
-                }
-                let isEditable = self.systemUtility?.isFocusedTextField() ?? false
-                self.isSelectedTextEditable = isEditable
-                completion(.init(
-                    text: text,
-                    selectTextType: .menuBarActionCopy,
-                    isEditable: isEditable
-                ))
-            }
+
+        if let snapshot = await getSelectedTextBySimulatedKey(),
+           let text = snapshot.text?.trim(),
+           !text.isEmpty {
+            return snapshot
         }
+
+        logError("Get selected text by simulated key is empty, try to use menu bar action copy")
+
+        let (text, _) = await getSelectedTextByMenuBarActionCopy()
+        guard let trimmed = text?.trim(), !trimmed.isEmpty else {
+            return nil
+        }
+
+        let isEditable = systemUtility?.isFocusedTextField() ?? false
+        return .init(
+            text: trimmed,
+            selectTextType: .menuBarActionCopy,
+            isEditable: isEditable
+        )
     }
 
-    private func getSelectedTextByMenuBarActionCopyFirst(_ completion: @escaping (SelectedTextSnapshot?) -> ()) {
+    private func getSelectedTextByMenuBarActionCopyFirst() async -> SelectedTextSnapshot? {
         logInfo("Get selected text by menu bar action copy first")
 
         guard let contextProvider else {
-            completion(nil)
-            return
+            return nil
         }
 
         let frontmostTriggerType = contextProvider.frontmostAppTriggerType(
@@ -280,39 +394,35 @@ final class SelectionWorkflow {
             logInfo(
                 "Frontmost app trigger type does not contain current trigger type: \(EventMonitor.shared.triggerType)"
             )
-            completion(nil)
-            return
+            return nil
         }
 
-        getSelectedTextByMenuBarActionCopy { [weak self] text, error in
-            guard let self else { return }
-            let trimmed = text?.trim() ?? ""
-            if !trimmed.isEmpty {
-                logInfo("Get selected text by menu bar action copy success: \(trimmed)")
-                let isEditable = systemUtility?.isFocusedTextField() ?? false
-                isSelectedTextEditable = isEditable
-                completion(.init(
-                    text: trimmed,
-                    selectTextType: .menuBarActionCopy,
-                    isEditable: isEditable
-                ))
-                return
-            }
-
-            if let error {
-                logError("Failed to get selected text by menu bar action copy: \(error)")
-            }
-
-            if systemUtility?.hasEnabledCopyMenuItem() == false {
-                logError("Has no enabled copy menu item, try to use simulated key to get selected text")
-                getSelectedTextBySimulatedKey(completion)
-            } else {
-                logError(
-                    "Get selected text by menu bar action copy is empty, and app has copy menu item, return empty text"
-                )
-                completion(nil)
-            }
+        let (text, error) = await getSelectedTextByMenuBarActionCopy()
+        let trimmed = text?.trim() ?? ""
+        if !trimmed.isEmpty {
+            logInfo("Get selected text by menu bar action copy success: \(trimmed)")
+            let isEditable = systemUtility?.isFocusedTextField() ?? false
+            return .init(
+                text: trimmed,
+                selectTextType: .menuBarActionCopy,
+                isEditable: isEditable
+            )
         }
+
+        if let error {
+            logError("Failed to get selected text by menu bar action copy: \(error)")
+        }
+
+        if hasNoEnabledCopyMenuItemRecently() || systemUtility?.hasEnabledCopyMenuItem() == false {
+            logError("Has no enabled copy menu item, try to use simulated key to get selected text")
+            rememberNoEnabledCopyMenuItem()
+            return await getSelectedTextBySimulatedKey()
+        }
+
+        logError(
+            "Get selected text by menu bar action copy is empty, and app has copy menu item, return empty text"
+        )
+        return nil
     }
 
     private func shouldForceGetSelectedText(axError: AXError) -> Bool {
@@ -382,5 +492,22 @@ final class SelectionWorkflow {
         let easydictBundleID = Bundle.main.bundleIdentifier ?? ""
         let frontmostBundleID = contextProvider?.frontmostApplication?.bundleIdentifier ?? ""
         return !easydictBundleID.isEmpty && easydictBundleID == frontmostBundleID
+    }
+
+    private func hasNoEnabledCopyMenuItemRecently() -> Bool {
+        let bundleID = contextProvider?.frontmostApplication?.bundleIdentifier ?? ""
+        guard !bundleID.isEmpty else { return false }
+
+        return lastNoCopyMenuItemBundleID == bundleID
+            && Date().timeIntervalSinceReferenceDate - lastNoCopyMenuItemTimestamp < Constants
+            .noCopyMenuItemCacheInterval
+    }
+
+    private func rememberNoEnabledCopyMenuItem() {
+        let bundleID = contextProvider?.frontmostApplication?.bundleIdentifier ?? ""
+        guard !bundleID.isEmpty else { return }
+
+        lastNoCopyMenuItemBundleID = bundleID
+        lastNoCopyMenuItemTimestamp = Date().timeIntervalSinceReferenceDate
     }
 }

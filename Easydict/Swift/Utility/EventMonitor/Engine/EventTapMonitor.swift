@@ -21,7 +21,34 @@ final class EventTapMonitor {
 
     /// Starts the CGEventTap for global keyboard events.
     func start() {
-        stop()
+        if Thread.isMainThread {
+            startOnMainThread()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.startOnMainThread()
+            }
+        }
+    }
+
+    /// Stops the CGEventTap and removes the run loop source.
+    func stop() {
+        if Thread.isMainThread {
+            stopOnMainThread()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stopOnMainThread()
+            }
+        }
+    }
+
+    // MARK: Private
+
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: CFRunLoop?
+
+    private func startOnMainThread() {
+        stopOnMainThread()
 
         let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, refcon in
@@ -51,24 +78,22 @@ final class EventTapMonitor {
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
         runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        runLoop = CFRunLoopGetCurrent()
+        if let runLoop {
+            CFRunLoopAddSource(runLoop, source, .commonModes)
+        }
         CGEvent.tapEnable(tap: eventTap, enable: true)
     }
 
-    /// Stops the CGEventTap and removes the run loop source.
-    func stop() {
+    private func stopOnMainThread() {
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
-            if let runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+            if let runLoopSource, let runLoop {
+                CFRunLoopRemoveSource(runLoop, runLoopSource, .commonModes)
             }
             runLoopSource = nil
+            runLoop = nil
             self.eventTap = nil
         }
     }
-
-    // MARK: Private
-
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
 }

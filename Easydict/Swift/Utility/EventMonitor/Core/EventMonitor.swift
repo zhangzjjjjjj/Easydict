@@ -137,8 +137,17 @@ final class EventMonitor: NSObject {
     }
 
     func stop() {
+        cancelDismissPopButton()
+        cancelDelayGetSelectedText()
         eventMonitorEngine.stop()
         eventTapMonitor.stop()
+        selectionWorkflow.cancelPendingWork()
+        triggerEvaluator.resetState()
+        popButtonController.resetState()
+        popButtonController.isPopButtonVisible = false
+        currentModifierFlags = []
+        shouldBypassDismissIgnore = false
+        lastEvent = nil
     }
 
     /// Monitor local and global events.
@@ -272,7 +281,10 @@ final class EventMonitor: NSObject {
         case .scrollWheel:
             popButtonController.handleScrollWheel(event)
         case .mouseMoved:
-            popButtonController.handleMouseMoved(isMouseInExpandedFrame: isMouseInPopButtonExpandedFrame())
+            popButtonController.handleMouseMoved(
+                event,
+                isMouseInExpandedFrame: isMouseInPopButtonExpandedFrame()
+            )
         case .flagsChanged:
 //            log("flagsChanged, modifierFlags rawValue: \(event.modifierFlags.rawValue)")
 //            log("keyCode: \(event.keyCode)")
@@ -430,8 +442,13 @@ final class EventMonitor: NSObject {
         if shouldBypassDismissIgnore == false, popButtonController.shouldIgnoreDismiss() {
             return
         }
+
+        cancelDismissPopButton()
+        selectionWorkflow.cancelPendingWork()
         dismissPopButtonBlock?()
         popButtonController.isPopButtonVisible = false
+        popButtonController.resetState()
+        triggerEvaluator.resetState()
         eventTapMonitor.stop()
     }
 

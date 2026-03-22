@@ -25,16 +25,35 @@ final class PopButtonVisibilityController {
         movedY = 0
     }
 
+    func resetState() {
+        movedY = 0
+        lastScrollWheelEventTimestamp = 0
+        lastMouseMovedEventTimestamp = 0
+        lastEvent = nil
+    }
+
     func handleScrollWheel(_ event: NSEvent) {
         guard isPopButtonVisible else { return }
+        guard shouldHandleEvent(
+            timestamp: event.timestamp,
+            lastTimestamp: &lastScrollWheelEventTimestamp,
+            minimumInterval: Constants.scrollWheelThrottleInterval
+        ) else { return }
+
         movedY += event.scrollingDeltaY
         if abs(movedY) > Constants.maxScrollDelta {
             dismissHandler?()
         }
     }
 
-    func handleMouseMoved(isMouseInExpandedFrame: Bool) {
+    func handleMouseMoved(_ event: NSEvent, isMouseInExpandedFrame: Bool) {
         guard isPopButtonVisible else { return }
+        guard shouldHandleEvent(
+            timestamp: event.timestamp,
+            lastTimestamp: &lastMouseMovedEventTimestamp,
+            minimumInterval: Constants.mouseMovedThrottleInterval
+        ) else { return }
+
         if !isMouseInExpandedFrame {
             dismissHandler?()
         }
@@ -49,9 +68,27 @@ final class PopButtonVisibilityController {
 
     private enum Constants {
         static let maxScrollDelta: CGFloat = 80
+        static let scrollWheelThrottleInterval: TimeInterval = 0.05
+        static let mouseMovedThrottleInterval: TimeInterval = 0.1
     }
 
     private var movedY: CGFloat = 0
+    private var lastScrollWheelEventTimestamp: TimeInterval = 0
+    private var lastMouseMovedEventTimestamp: TimeInterval = 0
+
+    private func shouldHandleEvent(
+        timestamp: TimeInterval,
+        lastTimestamp: inout TimeInterval,
+        minimumInterval: TimeInterval
+    )
+        -> Bool {
+        if lastTimestamp == 0 || timestamp - lastTimestamp >= minimumInterval {
+            lastTimestamp = timestamp
+            return true
+        }
+
+        return false
+    }
 
     private func isCmdCEvent(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown || event.type == .keyUp else {
